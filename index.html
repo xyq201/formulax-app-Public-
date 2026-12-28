@@ -4737,8 +4737,8 @@ function loadEmbeddedData() {
         }
 
     }
-
-
+    // localStorage 缺失/为空时，从 IndexedDB 离线缓存恢复成分转换库
+    try { setTimeout(function(){ fxRestoreConvFromIdb(); }, 600); } catch(e) {}
 
     // 2. 加载配方检索/编辑用原料库
 
@@ -4758,7 +4758,9 @@ function loadEmbeddedData() {
 
             dbMaterials = parsedDb;
 
-            INCI_MAP = savedInci ? JSON.parse(savedInci) : {};
+            var __parsedInci = null;
+            try { __parsedInci = savedInci ? JSON.parse(savedInci) : null; } catch(ePI) { __parsedInci = null; }
+            INCI_MAP = (__parsedInci && Object.keys(__parsedInci).length) ? __parsedInci : ((INCI_MAP && typeof INCI_MAP === 'object') ? INCI_MAP : {});
 
             defaultMaterials = JSON.parse(JSON.stringify(dbMaterials));
 
@@ -14328,14 +14330,167 @@ function persistNewMaterial(rec) {
     return { key: key, updated: !!existingKey };
 }
 
+// 成分转换库安全持久化：
+// 1) localStorage 逐 key 独立写入，优先保障 fc_converter_db；配额不足时自动释放可重建的 INCI 缓存并精简重试；
+// 2) 同步把完整库写入 IndexedDB meta.fx_lib_cache（不受 5MB 配额限制），刷新/切标签时兜底恢复。
+function fxSlimMaterialsMap(map){
+    var out = {};
+    Object.keys(map || {}).forEach(function(k){
+        if (/^_/.test(k)) return;
+        var m = map[k];
+        if (!m || typeof m !== 'object') return;
+        var c = {};
+        for (var p in m) { if (p !== '_source_ingredient' && p !== '_raw_excel') c[p] = m[p]; }
+        out[k] = c;
+    });
+    return out;
+}
+function fxTrySetLS(key, value){
+    try { localStorage.setItem(key, value); return true; } catch(e) { return false; }
+}
+// 自包含 IndexedDB meta 读写（不依赖 IIFE 内部的 saveMeta/getMeta/db）
+function fxIdbMetaPut(key, value){
+    return new Promise(function(resolve){
+        try {
+            var req = indexedDB.open('FormulaXOfflineDB_v2', 1);
+            req.onupgradeneeded = function(e){
+                try {
+                    var d = e.target.result;
+                    if (!d.objectStoreNames.contains('meta')) d.createObjectStore('meta', {keyPath:'key'});
+                    if (!d.objectStoreNames.contains('ingredients')) d.createObjectStore('ingredients', {keyPath:'code'});
+                    if (!d.objectStoreNames.contains('formulas')) d.createObjectStore('formulas', {keyPath:'id'});
+                    if (!d.objectStoreNames.contains('prices')) d.createObjectStore('prices', {keyPath:'code'});
+                } catch(eU) {}
+            };
+            req.onsuccess = function(){
+                var idb = req.result;
+                try {
+                    if (!idb.objectStoreNames.contains('meta')) { try{idb.close();}catch(eC){} resolve(false); return; }
+                    var tx = idb.transaction(['meta'], 'readwrite');
+                    tx.oncomplete = function(){ try{idb.close();}catch(e){} resolve(true); };
+                    tx.onerror = function(){ try{idb.close();}catch(e){} resolve(false); };
+                    tx.onabort = function(){ try{idb.close();}catch(e){} resolve(false); };
+                    tx.objectStore('meta').put({ key: key, value: value });
+                } catch(e) { try{idb.close();}catch(e2){} resolve(false); }
+            };
+            req.onerror = function(){ resolve(false); };
+            req.onblocked = function(){ resolve(false); };
+        } catch(e) { resolve(false); }
+    });
+}
+function fxIdbMetaGet(key){
+    return new Promise(function(resolve){
+        try {
+            var req = indexedDB.open('FormulaXOfflineDB_v2', 1);
+            req.onupgradeneeded = function(e){
+                try {
+                    var d = e.target.result;
+                    if (!d.objectStoreNames.contains('meta')) d.createObjectStore('meta', {keyPath:'key'});
+                    if (!d.objectStoreNames.contains('ingredients')) d.createObjectStore('ingredients', {keyPath:'code'});
+                    if (!d.objectStoreNames.contains('formulas')) d.createObjectStore('formulas', {keyPath:'id'});
+                    if (!d.objectStoreNames.contains('prices')) d.createObjectStore('prices', {keyPath:'code'});
+                } catch(eU) {}
+            };
+            req.onsuccess = function(){
+                var idb = req.result;
+                try {
+                    if (!idb.objectStoreNames.contains('meta')) { try{idb.close();}catch(eC){} resolve(null); return; }
+                    var tx = idb.transaction(['meta'], 'readonly');
+                    var g = tx.objectStore('meta').get(key);
+                    g.onsuccess = function(){ var v = g.result && g.result.value; try{idb.close();}catch(e){} resolve(v); };
+                    g.onerror = function(){ try{idb.close();}catch(e){} resolve(null); };
+                } catch(e) { try{idb.close();}catch(e2){} resolve(null); }
+            };
+            req.onerror = function(){ resolve(null); };
+            req.onblocked = function(){ resolve(null); };
+        } catch(e) { resolve(null); }
+    });
+}
+// 关键：同步来的成分转换库必须可靠落盘，刷新/重开不再清空
+function fxPersistConvSafe(){
+    var st = { conv: false, slim: false, freed: [], count: Object.keys(converterDbMaterials || {}).length };
+    var convStr = JSON.stringify(converterDbMaterials || {});
+    st.conv = fxTrySetLS('fc_converter_db', convStr);
+    if (!st.conv) {
+        // 配额不足：依次释放可由离线库重建的 INCI 缓存，给转换库腾空间
+        var freeOrder = ['fc_converter_inci', 'fc_inci'];
+        for (var i = 0; i < freeOrder.length && !st.conv; i++) {
+            try { localStorage.removeItem(freeOrder[i]); st.freed.push(freeOrder[i]); } catch(eR) {}
+            st.conv = fxTrySetLS('fc_converter_db', convStr);
+        }
+        if (!st.conv && fxTrySetLS('fc_converter_db', JSON.stringify(fxSlimMaterialsMap(converterDbMaterials)))) {
+            st.conv = true; st.slim = true;
+        }
+    }
+    // INCI 缓存尽力写回；写不进也没关系，离线库里有完整备份，下次启动自动恢复
+    fxTrySetLS('fc_converter_inci', JSON.stringify(converterInciMap || {}));
+    fxTrySetLS('fc_inci', JSON.stringify(INCI_MAP || {}));
+    // IndexedDB 兜底（不受 localStorage 5MB 配额限制）：保存完整快照
+    fxIdbMetaPut('fx_lib_cache', {
+        converter_db: converterDbMaterials || {},
+        converter_inci: converterInciMap || {},
+        db: dbMaterials || {},
+        inci: INCI_MAP || {},
+        savedAt: Date.now()
+    });
+    if (!st.conv) { try { addLog('⚠ 成分转换库已写入离线库兜底（localStorage 配额不足），刷新后会自动恢复', 'warning'); } catch(e) {} }
+    return st;
+}
+// 启动时从离线库恢复：转换库补缺 + 被配额挤掉的主库 INCI/原料缓存补回
+function fxRestoreConvFromIdb(){
+    return fxIdbMetaGet('fx_lib_cache').then(function(cache){
+        if (!cache) return false;
+        var changed = false, notes = [];
+        var curConv = Object.keys(converterDbMaterials || {}).length;
+        var cachedConv = (cache.converter_db && typeof cache.converter_db === 'object') ? cache.converter_db : {};
+        if (Object.keys(cachedConv).length > curConv) {
+            Object.keys(cachedConv).forEach(function(k){
+                if (!Object.prototype.hasOwnProperty.call(converterDbMaterials, k)) converterDbMaterials[k] = cachedConv[k];
+            });
+            changed = true;
+        }
+        var cachedConvInci = (cache.converter_inci && typeof cache.converter_inci === 'object') ? cache.converter_inci : {};
+        Object.keys(cachedConvInci).forEach(function(k){
+            if (!Object.prototype.hasOwnProperty.call(converterInciMap, k)) { converterInciMap[k] = cachedConvInci[k]; changed = true; }
+        });
+        if (Object.keys(converterDbMaterials || {}).length && curConv === 0) {
+            defaultConverterMaterials = JSON.parse(JSON.stringify(converterDbMaterials));
+            defaultConverterInciMap = JSON.parse(JSON.stringify(converterInciMap));
+            notes.push('转换库 ' + Object.keys(converterDbMaterials).length + ' 条');
+        }
+        // 主库 INCI：本地缓存被配额清理时，从离线库补回（保留内嵌默认表）
+        var hasInciLS = false, hasDbLS = false;
+        try { hasInciLS = !!localStorage.getItem('fc_inci'); hasDbLS = !!localStorage.getItem('fc_db'); } catch(eLS) {}
+        var cachedInci = (cache.inci && typeof cache.inci === 'object') ? cache.inci : {};
+        if (!hasInciLS && Object.keys(cachedInci).length) {
+            Object.keys(cachedInci).forEach(function(k){ INCI_MAP[k] = cachedInci[k]; });
+            try { localStorage.setItem('fc_inci', JSON.stringify(INCI_MAP)); } catch(eWI) {}
+            notes.push('INCI ' + Object.keys(cachedInci).length + ' 条');
+            changed = true;
+        }
+        var cachedDb = (cache.db && typeof cache.db === 'object') ? cache.db : {};
+        if (!hasDbLS && Object.keys(cachedDb).length && Object.keys(dbMaterials || {}).length === 0) {
+            Object.keys(cachedDb).forEach(function(k){ dbMaterials[k] = cachedDb[k]; });
+            defaultMaterials = JSON.parse(JSON.stringify(dbMaterials));
+            try { localStorage.setItem('fc_db', JSON.stringify(dbMaterials)); } catch(eWD) {}
+            notes.push('主原料库 ' + Object.keys(dbMaterials).length + ' 条');
+            changed = true;
+        }
+        if (!changed) return false;
+        try { fxPersistConvSafe(); } catch(eP) {}
+        try { addLog('已从离线缓存恢复：' + notes.join('、')); } catch(eL) {}
+        try { if (typeof rebuildIngToFid === 'function') rebuildIngToFid(); } catch(eR1) {}
+        try { if (typeof checkDataStatus === 'function') checkDataStatus(); } catch(eR2) {}
+        try { updateStatus('就绪 - ' + Object.keys(converterDbMaterials || {}).length + ' 条原料'); } catch(eU) {}
+        return true;
+    }).catch(function(){ return false; });
+}
 function persistLibraries() {
-    try {
-        localStorage.setItem('fc_db', JSON.stringify(dbMaterials));
-        localStorage.setItem('fc_inci', JSON.stringify(INCI_MAP));
-        localStorage.setItem('fc_converter_db', JSON.stringify(converterDbMaterials));
-        localStorage.setItem('fc_converter_inci', JSON.stringify(converterInciMap));
-    } catch(e) {
-        addLog('警告：无法保存到本地存储', 'warn');
+    // 核心转换库优先落盘，其余逐 key 独立写入，互不影响
+    fxPersistConvSafe();
+    var dbStr = JSON.stringify(dbMaterials || {});
+    if (!fxTrySetLS('fc_db', dbStr)) {
+        try { fxTrySetLS('fc_db', JSON.stringify(fxSlimMaterialsMap(dbMaterials))); } catch(e) {}
     }
 }
 
@@ -17258,10 +17413,8 @@ var DB_VERSION = 1;
                 st.inciAdded++;
               });
               if (st.added || st.inciAdded) {
-                try { localStorage.setItem('fc_converter_db', JSON.stringify(converterDbMaterials)); }
-                catch(e1){ st.cacheErr = (e1 && e1.name ? e1.name : '写入失败'); }
-                try { localStorage.setItem('fc_converter_inci', JSON.stringify(converterInciMap)); }
-                catch(e2){ if (!st.cacheErr) st.cacheErr = (e2 && e2.name ? e2.name : '写入失败'); }
+                var ps = fxPersistConvSafe();
+                if (!ps.conv) st.cacheErr = 'QuotaExceededError（已启用离线库兜底）';
               }
             } catch(eConvImport) { /* 转换库合并失败不影响其余数据导入 */ }
             convImportStat = st;
@@ -18394,6 +18547,10 @@ var DB_VERSION = 1;
         if (typeof addLog === 'function') addLog('同步：成分转换库新增 ' + st.convNew + ' 条，库外新原料同步 ' + st.outNew + ' 条（含附件信息 ' + st.att + ' 个），INCI 映射新增 ' + st.inciNew + ' 项', 'success');
       } catch(e) {}
     }
+    // 即使本次无新增，也确保内存中已有转换库已安全落盘（修复上次 localStorage 写入失败导致刷新归零）
+    if (Object.keys(converterDbMaterials || {}).length) {
+      try { fxPersistConvSafe(); } catch(e) {}
+    }
     return st;
   }
 
@@ -19450,6 +19607,14 @@ var DB_VERSION = 1;
                 + (st.inciNew ? '、INCI 映射 ' + st.inciNew + ' 项' : '');
             }
           } catch(eC) {}
+        }
+        // 增量回传补不回已清空的转换库：本地转换库为空时自动从主机拉全量 /api/converter_db
+        if (!Object.keys(converterDbMaterials || {}).length && d.from) {
+          try {
+            fxSyncHostConverterLib(d.from).then(function(s){
+              if (s && s.ok) setHostStatusMsg('✅ 已从主机补回成分转换库 ' + (s.convNew || 0) + ' 条', '#16a34a');
+            });
+          } catch(eFull) {}
         }
         if (d.from) { try { fxSetLastGood(d.from); } catch(e){} }
         setHostStatusMsg('✅ 已从主机页面带回数据：原料 ' + n + ' 条 / 配方 ' + f + ' 个 / 价格 ' + pr + ' 条' + extra, '#16a34a');
