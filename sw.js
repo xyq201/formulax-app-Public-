@@ -1,66 +1,127 @@
-/* FormulaX sw.js — v10.24 跨域放行版
- * v10.21 版的问题：fetch 拦截对页面发出的所有 GET（包括跨域的主机同步
- * http://192.168.x.x:5002、AI 接口等）都做了 respondWith，而 SW 内部
- * 再发内网 http 请求会被安全层处理失败，导致主机同步报 HTTP 503。
- * 修复原则：SW 只管本站资源的离线兜底，跨域请求一律放行（不拦截、不缓存），
- * 交给浏览器原生网络栈 —— 主机同步、AI 接口等行为与"无 SW"时完全一致。
+/*
+ * FormulaX 离线缓存 Service Worker（v1）
+ * 背景：GitHub Pages 对静态文件固定返回 Cache-Control: max-age=600，
+ *       超过 10 分钟缓存过期，整个页面又要重新下载，跨境访问 github.io 很慢。
+ * 策略：
+ *   - 页面导航（HTML）：先返回本地缓存（秒开），同时后台拉取新版本并更新缓存；
+ *     若发现内容有更新，会给当前页面发消息，页面弹出「点击刷新」提示条。
+ *   - assets/ 下的大库（ExcelJS / SheetJS / pdf.js）：缓存优先，命中后不再重复下载。
+ *   - 其它同源请求不拦截，走浏览器默认逻辑。
+ * 更新页面内容后若想强制清空旧缓存：把 CACHE 版本号 +1 即可。
  */
-var CACHE_NAME = 'formulax-v1024';
+var CACHE = 'formulax-shell-v1';
+
+function notifyUpdated() {
+  try {
+    self.clients.matchAll({ type: 'window' }).then(function (list) {
+      list.forEach(function (client) { client.postMessage({ type: 'fx-updated' }); });
+    });
+  } catch (e) {}
+}
 
 self.addEventListener('install', function (event) {
-  // 不预缓存任何东西，安装即生效
   self.skipWaiting();
+  // 预缓存页面地址（首次访问后再次打开即可命中缓存）
+  event.waitUntil(
+    caches.open(CACHE).then(function (cache) {
+      return cache.add(new Request('./', { cache: 'reload' })).catch(function () {});
+    })
+  );
 });
 
 self.addEventListener('activate', function (event) {
   event.waitUntil(
-    caches.keys().then(function (names) {
-      return Promise.all(
-        names.filter(function (n) { return n !== CACHE_NAME; })
-             .map(function (n) { return caches.delete(n); })
-      );
+    caches.keys().then(function (keys) {
+      return Promise.all(keys.map(function (k) {
+        return k === CACHE ? null : caches.delete(k);
+      }));
+    }).then(function () {
+      return self.clients.claim();
     })
   );
-  self.clients.claim();
 });
 
 self.addEventListener('fetch', function (event) {
   var req = event.request;
   if (req.method !== 'GET') return;
 
-  // ★ 关键修复：跨域请求一律放行，绝不 respondWith
-  //   （主机同步 http://192.168.x.x、AI 接口等不经过 SW）
-  try {
-    if (new URL(req.url).origin !== self.location.origin) return;
-  } catch (e) { return; }
+  var url;
+  try { url = new URL(req.url); } catch (e) { return; }
+  if (url.origin !== self.location.origin) return;
 
-  // 以下只处理本站请求
-  var accept = '';
-  try { accept = req.headers.get('Accept') || ''; } catch (e2) {}
-  var isNavigate = req.mode === 'navigate' || accept.indexOf('text/html') !== -1;
+  // 1. 页面导航：缓存优先 + 后台更新（Stale-While-Revalidate）
+  if (req.mode === 'navigate') {
+    var dirUrl = url.origin + url.pathname.replace(/[^/]*$/, '');
 
-  if (isNavigate) {
-    // 页面导航：网络优先，绝不拿缓存挡在前面；只有断网才回退缓存首页
+    var refresh = fetch(req.url, { cache: 'no-cache', credentials: 'same-origin' }).then(function (res) {
+      if (!res || !res.ok) return res;
+      var ct = res.headers.get('content-type') || '';
+      if (ct.indexOf('text/html') === -1) return res;
+      return caches.open(CACHE).then(function (cache) {
+        return cache.match(req, { ignoreSearch: true }).then(function (old) {
+          if (!old) {
+            return cache.put(req.url, res.clone()).then(function () { return res; });
+          }
+          return old.text().then(function (oldText) {
+            return res.clone().text().then(function (newText) {
+              var changed = oldText !== newText;
+              return cache.put(req.url, res.clone()).then(function () {
+                if (changed) notifyUpdated();
+                return res;
+              });
+            });
+          }).catch(function () {
+            return cache.put(req.url, res.clone()).then(function () { return res; });
+          });
+        });
+      });
+    }).catch(function () { return null; });
+
+    event.waitUntil(refresh.catch(function () {}));
+
     event.respondWith(
-      fetch(req).then(function (resp) {
-        if (resp && resp.status === 200) {
-          var cl = resp.clone();
-          caches.open(CACHE_NAME).then(function (c) { c.put('./index.html', cl); });
-        }
-        return resp;
-      }).catch(function () { return caches.match('./index.html'); })
+      caches.open(CACHE).then(function (cache) {
+        return cache.match(req, { ignoreSearch: true }).then(function (hit) {
+          if (hit) return hit;
+          // 同一页面的两种地址（/repo/ 与 /repo/index.html）互为等价，尝试命中目录地址
+          return cache.match(dirUrl, { ignoreSearch: true }).then(function (hit2) {
+            if (hit2) return hit2;
+            return refresh.then(function (res) {
+              return res || new Response('当前处于离线状态，页面尚未缓存，请联网后重试。', {
+                status: 503,
+                headers: { 'Content-Type': 'text/plain; charset=utf-8' }
+              });
+            });
+          });
+        });
+      })
     );
     return;
   }
 
-  // 其它本站 GET 资源：网络优先，失败回缓存（断网时图标等仍可用）
-  event.respondWith(
-    fetch(req).then(function (resp) {
-      if (resp && resp.status === 200) {
-        var cl = resp.clone();
-        caches.open(CACHE_NAME).then(function (c) { c.put(req, cl); });
-      }
-      return resp;
-    }).catch(function () { return caches.match(req); })
-  );
+  // 2. 大库资源：缓存优先（这些库文件内容稳定，命中后不再走网络）
+  if (/\/assets\//.test(url.pathname)) {
+    event.respondWith(
+      caches.open(CACHE).then(function (cache) {
+        return cache.match(req, { ignoreSearch: true }).then(function (hit) {
+          if (hit) return hit;
+          return fetch(req).then(function (res) {
+            if (res && res.ok) {
+              var copy = res.clone();
+              cache.put(req, copy);
+            }
+            return res;
+          }).catch(function () {
+            return new Response('组件加载失败：当前网络不可用，请联网后重试。', {
+              status: 503,
+              headers: { 'Content-Type': 'text/plain; charset=utf-8' }
+            });
+          });
+        });
+      })
+    );
+    return;
+  }
+
+  // 3. 其它同源资源：不拦截
 });
