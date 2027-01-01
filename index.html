@@ -38,10 +38,18 @@
     }, 2500);
   });
 
-  // 收到 SW 的“页面有新版本”提示：显示可点击的刷新条（不打断当前操作）
+  // 收到 SW 的“页面有新版本”提示：自动刷新一次（30 秒内只自动刷一次，防循环）；失败再显示可点击刷新条
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.addEventListener('message', function (ev) {
       if (!ev.data || ev.data.type !== 'fx-updated') return;
+      try {
+        var lastAt = parseInt(sessionStorage.getItem('fx_update_auto_reload_at') || '0', 10) || 0;
+        if (Date.now() - lastAt > 30000) {
+          sessionStorage.setItem('fx_update_auto_reload_at', String(Date.now()));
+          location.reload();
+          return;
+        }
+      } catch (eAR) {}
       if (document.getElementById('fxUpdateBar')) return;
       var bar = document.createElement('div');
       bar.id = 'fxUpdateBar';
@@ -9938,93 +9946,90 @@ function aiPrepareImageSlices(file) {
     });
 }
 
-// 加载 pdf.js（v10.56：按需加载本地组件 assets/pdf.min.js + worker，首屏不下载）
-// v10.58：worker 改为「读取 worker 脚本文本 → Blob URL」交给 pdf.js，不再让浏览器按相对路径二次加载 worker。
-//   背景：部分手机浏览器在第二次识别时创建 Worker 失败，pdf.js 退回 fake worker 时还要用 <script> 加载
-//   assets/pdf.worker.min.js，若这一步失败就报 “Setting up fake worker failed: Cannot load script at …”，
-//   且该次失败会被 pdf.js 缓存，之后不刷新页面就一直报错。
-//   Blob URL 在本页内长期有效：真实 Worker 和 fake worker（loadScript 加载 blob）都能用；
-//   脚本文本获取走 fetch（命中 Service Worker 缓存，断网也能读）。
+// 加载 pdf.js（按需加载本地组件 assets/pdf.min.js + worker；首屏不下载）
+// v10.59：改为「<script> 把 worker 脚本加载到主线程（window.pdfjsWorker）+ workerSrc 指向本地文件」：
+//   1) 真实 Worker 可用时正常多线程解析；
+//   2) Worker 创建失败（部分手机浏览器偶发）时，pdf.js 回退 fake worker（主线程模式）；
+//      它发现 window.pdfjsWorker 已在主线程就绪，就直接复用，不再用 <script> 二次加载 worker 文件
+//      —— 因此不会再出现 “Setting up fake worker failed: Cannot load script at …”，也不受该次失败被 pdf.js 缓存的影响；
+//   3) 若主线程 worker 脚本没加载成功，再回退「fetch 文本 → Blob URL」给 pdf.js。
 var __fxPdfLoadPromise = null;
-var __fxPdfWorkerUrl = '';
-var __fxPdfWorkerPromise = null;
-window.__FX_PDF_WORKER_BLOB__ = '';
+var __fxPdfWorkerReady = null;
+var __fxPdfWorkerBlobUrl = '';
 
-function __fxReadPdfWorkerText() {
-    var tryXhr = function(){
-        return new Promise(function(resolve, reject){
+function __fxIsPdfWorkerReady() {
+    try { return !!(window.pdfjsWorker && window.pdfjsWorker.WorkerMessageHandler); } catch (e) { return false; }
+}
+function __fxLoadPdfWorkerScripts() {
+    if (__fxIsPdfWorkerReady()) return Promise.resolve(true);
+    if (__fxPdfWorkerReady) return __fxPdfWorkerReady;
+    __fxPdfWorkerReady = new Promise(function(resolve){
+        var triedAbs = false;
+        var tryLoad = function(url){
             try {
-                var x = new XMLHttpRequest();
-                x.open('GET', 'assets/pdf.worker.min.js', true);
-                x.onload = function(){
-                    if ((x.status === 200 || x.status === 0) && x.responseText && x.responseText.length > 1000) resolve(x.responseText);
-                    else reject(new Error('worker XHR HTTP ' + x.status));
+                var s = document.createElement('script');
+                s.src = url;
+                s.async = true;
+                s.onload = function(){ resolve(__fxIsPdfWorkerReady()); };
+                s.onerror = function(){
+                    if (!triedAbs) { triedAbs = true; tryLoad(new URL('assets/pdf.worker.min.js', document.baseURI).href); return; }
+                    resolve(__fxIsPdfWorkerReady());
                 };
-                x.onerror = function(){ reject(new Error('worker XHR 失败')); };
-                x.send();
-            } catch (e) { reject(e); }
-        });
-    };
-    if (typeof fetch !== 'function') return tryXhr();
+                (document.head || document.documentElement).appendChild(s);
+            } catch (e) { resolve(__fxIsPdfWorkerReady()); }
+        };
+        tryLoad('assets/pdf.worker.min.js');
+    });
+    __fxPdfWorkerReady.then(function(ok){ if (!ok) __fxPdfWorkerReady = null; });
+    return __fxPdfWorkerReady;
+}
+function __fxGetPdfWorkerBlob() {
+    if (__fxPdfWorkerBlobUrl) return Promise.resolve(__fxPdfWorkerBlobUrl);
     return fetch('assets/pdf.worker.min.js').then(function(r){
         if (!r.ok) throw new Error('HTTP ' + r.status);
         return r.text();
     }).then(function(t){
         if (!t || t.length < 1000) throw new Error('worker 内容异常');
-        return t;
-    }).catch(function(){
-        // 兜底：XHR 再取一次（老浏览器 / fetch 被拦截）
-        return tryXhr();
+        __fxPdfWorkerBlobUrl = URL.createObjectURL(new Blob([t], { type: 'text/javascript' }));
+        return __fxPdfWorkerBlobUrl;
     });
-}
-function __fxGetPdfWorkerUrl() {
-    if (__fxPdfWorkerUrl) return Promise.resolve(__fxPdfWorkerUrl);
-    if (__fxPdfWorkerPromise) return __fxPdfWorkerPromise;
-    __fxPdfWorkerPromise = __fxReadPdfWorkerText().then(function(txt){
-        var url = URL.createObjectURL(new Blob([txt], { type: 'text/javascript' }));
-        __fxPdfWorkerUrl = url;
-        try { window.__FX_PDF_WORKER_BLOB__ = url; } catch (e) {}
-        return url;
-    });
-    __fxPdfWorkerPromise = __fxPdfWorkerPromise.catch(function(e){
-        __fxPdfWorkerPromise = null;
-        throw e;
-    });
-    return __fxPdfWorkerPromise;
 }
 window.fxResetPdfWorker = function(){
-    try { if (__fxPdfWorkerUrl && typeof URL !== 'undefined' && URL.revokeObjectURL) URL.revokeObjectURL(__fxPdfWorkerUrl); } catch (e) {}
-    __fxPdfWorkerUrl = '';
-    __fxPdfWorkerPromise = null;
-    try { window.__FX_PDF_WORKER_BLOB__ = ''; } catch (e) {}
+    try { if (__fxPdfWorkerBlobUrl && typeof URL !== 'undefined' && URL.revokeObjectURL) URL.revokeObjectURL(__fxPdfWorkerBlobUrl); } catch (e) {}
+    __fxPdfWorkerBlobUrl = '';
+    if (!__fxIsPdfWorkerReady()) __fxPdfWorkerReady = null;
 };
+function __fxSetPdfWorkerSrc() {
+    if (!window.pdfjsLib) return Promise.resolve();
+    var localUrl = '';
+    try { localUrl = new URL('assets/pdf.worker.min.js', document.baseURI).href; } catch (e) {}
+    // 主线程 worker 已加载成功：workerSrc 用本地文件 URL（真实 Worker 用；fake worker 直接复用 window.pdfjsWorker）
+    if (__fxIsPdfWorkerReady()) {
+        try { window.pdfjsLib.GlobalWorkerOptions.workerSrc = localUrl; } catch (e) {}
+        return Promise.resolve();
+    }
+    // 主线程 worker 脚本没成功：回退 Blob URL
+    return __fxGetPdfWorkerBlob().then(function(u){
+        try { window.pdfjsLib.GlobalWorkerOptions.workerSrc = u; } catch (e) {}
+    }).catch(function(){
+        try { window.pdfjsLib.GlobalWorkerOptions.workerSrc = localUrl; } catch (e) {}
+    });
+}
 function loadPdfJs() {
     if (window.pdfjsLib) {
-        return __fxGetPdfWorkerUrl().then(function(u){
-            try { window.pdfjsLib.GlobalWorkerOptions.workerSrc = u; } catch (e) {}
-            return window.pdfjsLib;
-        }).catch(function(){
-            // worker 文本实在拿不到（极端情况）：退回本地文件 URL，保持旧行为
-            try { window.pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('assets/pdf.worker.min.js', document.baseURI).href; } catch (e) {}
-            return window.pdfjsLib;
-        });
+        return __fxLoadPdfWorkerScripts().then(function(){ return __fxSetPdfWorkerSrc(); }).then(function(){ return window.pdfjsLib; });
     }
     if (__fxPdfLoadPromise) return __fxPdfLoadPromise;
-    // 并行：开始取 worker 文本（不阻塞 pdf.min.js 下载）
-    try { __fxGetPdfWorkerUrl().catch(function() {}); } catch (e0) {}
+    // 并行：主线程加载 worker 脚本（不阻塞 pdf.min.js 下载）
+    try { __fxLoadPdfWorkerScripts().catch(function() {}); } catch (e0) {}
     __fxPdfLoadPromise = new Promise(function(resolve, reject){
         var s = document.createElement('script');
         s.src = 'assets/pdf.min.js';
         s.async = true;
         s.onload = function(){
             if (!window.pdfjsLib) { __fxPdfLoadPromise = null; try { reject(new Error('PDF解析库加载异常')); } catch (e) {} return; }
-            __fxGetPdfWorkerUrl().then(function(u){
-                try { window.pdfjsLib.GlobalWorkerOptions.workerSrc = u; } catch (e) {}
-                resolve(window.pdfjsLib);
-            }).catch(function(){
-                try { window.pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('assets/pdf.worker.min.js', document.baseURI).href; } catch (e) {}
-                resolve(window.pdfjsLib);
-            });
+            // 先等 worker 脚本加载结果，再决定 workerSrc（避免主线程脚本与 blob 文本重复下载）
+            __fxLoadPdfWorkerScripts().then(function(){ return __fxSetPdfWorkerSrc(); }).then(function(){ resolve(window.pdfjsLib); });
         };
         s.onerror = function(){
             __fxPdfLoadPromise = null;
