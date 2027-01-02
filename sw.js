@@ -54,7 +54,35 @@ function checkForUpdate(cache, req, hit, urlStr) {
         return hOld.text().then(function (oldText) {
           return res.clone().text().then(function (newText) {
             return cache.put(req.url, res.clone()).then(function () {
-              if (oldText !== newText) notifyUpdated();
+
+              if (oldText !== newText) {
+                notifyUpdated();
+                // 已打开的旧页面可能没有“自动刷新”逻辑（历史版本）：把页面重新导航到新缓存。
+                // 导航进行中 clients.matchAll 可能为空，延迟重试几次直到找到页面。
+                return (function navigateClients(attempt) {
+                  var delays = [500, 1200, 2500];
+                  return new Promise(function (resolve) {
+                    setTimeout(function () {
+                      self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(function (list) {
+                        if (!list.length) {
+                          if (attempt < delays.length - 1) { navigateClients(attempt + 1).then(resolve); }
+                          else resolve();
+                          return;
+                        }
+                        list.forEach(function (client) {
+                          try {
+                            if (/^https?:/i.test(client.url) && typeof client.navigate === 'function') {
+                              var p2 = client.navigate(client.url);
+                                  if (p2 && p2.catch) p2.catch(function () {});
+                            }
+                          } catch (e) {}
+                        });
+                        resolve();
+                      });
+                    }, delays[attempt]);
+                  });
+                })(0);
+              }
             });
           });
         });
